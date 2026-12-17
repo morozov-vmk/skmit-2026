@@ -1,0 +1,10 @@
+results/
+serial
+openmp
+mpi
+hybrid
+cuda_solver
+.DS_Store
+__pycache__/
+.submit-lock
+.submitting
