@@ -89,19 +89,34 @@ double ellipse_fraction(double x, double y, double hx, double hy) {
     return static_cast<double>(std::max(0.0L, std::min(1.0L, fraction)));
 }
 
-long double apply_at(const std::vector<double>& u, const std::vector<double>& diagonal,
-                     std::size_t k, std::size_t stride, double ax, double ay) {
-    return static_cast<long double>(diagonal[k]) * u[k]
-        - static_cast<long double>(ax) * (static_cast<long double>(u[k - stride]) + u[k + stride])
-        - static_cast<long double>(ay) * (static_cast<long double>(u[k - 1]) + u[k + 1]);
+#ifdef ENERGY_LONG_DOUBLE
+using Energy = long double;
+#else
+using Energy = double;
+#endif
+
+struct Sum {
+    Energy value = 0;
+    Energy correction = 0;
+
+    void add(Energy term) {
+        const Energy adjusted = term - correction;
+        const Energy next = value + adjusted;
+        correction = (next - value) - adjusted;
+        value = next;
+    }
+};
+
+Energy total(const std::vector<Energy>& rows, double area) {
+    Sum sum;
+    for (Energy value : rows) sum.add(value);
+    return area * sum.value;
 }
 
-void compensated_add(long double value, long double& sum, long double& correction) {
-    const long double adjusted = value - correction;
-    const long double next = sum + adjusted;
-    correction = (next - sum) - adjusted;
-    sum = next;
-}
+struct Diagnostics {
+    Energy energy;
+    double residual_norm, scaled_norm;
+};
 
 int main(int argc, char** argv) {
     try {
@@ -134,21 +149,14 @@ int main(int argc, char** argv) {
         const std::size_t max_iterations = static_cast<std::size_t>(M - 1) * (N - 1);
 
         const double setup_start = wall_time();
-        std::vector<double> u(size, 0.0);
-        std::vector<double> rhs(size, 0.0);
-        std::vector<double> diagonal(size, 0.0);
-        std::vector<double> r(size, 0.0);
-        std::vector<double> z(size, 0.0);
-        std::vector<double> p(size, 0.0);
-        std::vector<double> ap(size, 0.0);
-        std::vector<double> previous_u(size, 0.0);
-        std::vector<long double> row_energy(rows, 0.0L);
-        std::vector<long double> row_scale(rows, 0.0L);
-        std::vector<long double> row_residual(rows, 0.0L);
+        std::vector<double> u(size), trial(size), rhs(size), diagonal(size), inv_diag(size);
+        std::vector<double> r(size), z(size), p(size), ap(size);
+        std::vector<Energy> row_energy(rows);
+        double rhs_squared = 0.0;
         long double ellipse_area = 0.0L;
         int invalid_coefficients = 0;
 
-        #pragma omp parallel for reduction(+:ellipse_area,invalid_coefficients) schedule(static)
+        #pragma omp parallel for reduction(+:ellipse_area,invalid_coefficients,rhs_squared) schedule(static)
         for (int i = 1; i < M; ++i) {
             for (int j = 1; j < N; ++j) {
                 const std::size_t k = static_cast<std::size_t>(i) * stride + j;
@@ -158,6 +166,7 @@ int main(int argc, char** argv) {
                 ellipse_area += static_cast<long double>(fraction) * cell_area;
                 const double q = (1.0 - fraction) * inverse_epsilon_squared;
                 diagonal[k] = 2.0 * ax + 2.0 * ay + q;
+                inv_diag[k] = 1.0 / diagonal[k];
                 rhs[k] = fraction + q * std::sin(x + y);
                 if (i == 1) {
                     rhs[k] += ax * std::sin(x_left + y);
@@ -171,6 +180,7 @@ int main(int argc, char** argv) {
                 if (j == N - 1) {
                     rhs[k] += ay * std::sin(x + y_top);
                 }
+                rhs_squared += rhs[k] * rhs[k];
                 if (!std::isfinite(diagonal[k]) || !std::isfinite(rhs[k]) ||
                     !(diagonal[k] > 0.0)) {
                     ++invalid_coefficients;
@@ -188,275 +198,170 @@ int main(int argc, char** argv) {
         }
         const double setup_seconds = wall_time() - setup_start;
 
-        int threads = 1;
-        std::size_t iterations = 0;
-        bool stop = false;
-        bool converged = false;
-        bool breakdown = false;
-        bool zero_recursive_residual = false;
-        double rho = 0.0;
-        double next_rho = 0.0;
-        double pap = 0.0;
-        double step_squared = 0.0;
-        double step_norm = std::numeric_limits<double>::infinity();
-        double alpha = 0.0;
-        double beta = 0.0;
-        long double energy = 0.0L;
-        long double energy_scale = 0.0L;
-        long double candidate_energy = 0.0L;
-        long double candidate_scale = 0.0L;
-        long double checked_residual_squared = 0.0L;
-        double scaled_residual_norm = std::numeric_limits<double>::infinity();
-        std::size_t functional_increases = 0;
-        std::size_t restarts = 0;
-        std::size_t residual_checks = 0;
-        int consecutive_rejections = 0;
-        bool reject_step = false;
-        bool restart = false;
-        const double solve_start = wall_time();
-
-        #pragma omp parallel
-        {
-            #ifdef _OPENMP
-            #pragma omp single
-            {
-                threads = omp_get_num_threads();
+        auto apply = [&](const std::vector<double>& v, std::size_t k) {
+            return diagonal[k] * v[k] - ax * (v[k - stride] + v[k + stride])
+                                      - ay * (v[k - 1] + v[k + 1]);
+        };
+        auto inspect = [&](const std::vector<double>& v) -> Diagnostics {
+            double rr = 0.0, zz = 0.0;
+            #pragma omp parallel for reduction(+:rr,zz) schedule(static)
+            for (int i = 1; i < M; ++i) {
+                Sum sum;
+                for (int j = 1; j < N; ++j) {
+                    const std::size_t k = static_cast<std::size_t>(i) * stride + j;
+                    const double residual = rhs[k] - apply(v, k);
+                    const double scaled = residual * inv_diag[k];
+                    rr += residual * residual;
+                    zz += scaled * scaled;
+                    sum.add(Energy(-0.5) * v[k] * (Energy(rhs[k]) + residual));
+                }
+                row_energy[i] = sum.value;
             }
-            #endif
+            return Diagnostics{total(row_energy, cell_area), std::sqrt(cell_area * rr),
+                               std::sqrt(cell_area * zz)};
+        };
+        auto increased = [](Energy next, Energy last) -> bool {
+            const Energy scale = std::max(Energy(1), std::max(std::fabs(last), std::fabs(next)));
+            return next - last > 64 * std::numeric_limits<double>::epsilon() * scale;
+        };
 
-            #pragma omp for reduction(+:rho) schedule(static)
+        const double solve_start = wall_time();
+        int threads = 1;
+        double rho = 0.0;
+        #pragma omp parallel for reduction(+:rho) schedule(static)
+        for (int i = 1; i < M; ++i) {
+            #ifdef _OPENMP
+            if (i == 1) threads = omp_get_num_threads();
+            #endif
+            for (int j = 1; j < N; ++j) {
+                const std::size_t k = static_cast<std::size_t>(i) * stride + j;
+                r[k] = rhs[k];
+                p[k] = r[k] * inv_diag[k];
+                rho += r[k] * p[k];
+            }
+        }
+        rho *= cell_area;
+        bool zero_recursive_residual = (rho == 0.0);
+        bool converged = zero_recursive_residual;
+        bool breakdown = !std::isfinite(rho) || rho < 0.0;
+        double step_norm = converged ? 0.0 : std::numeric_limits<double>::infinity();
+        Energy energy = 0;
+        std::size_t iterations = 0, functional_increases = 0, restarts = 0, residual_checks = 0;
+        int consecutive_rejections = 0;
+        Diagnostics diagnostics{};
+        bool have_diagnostics = false;
+
+        while (!converged && !breakdown && iterations < max_iterations) {
+            double pap = 0.0;
+            #pragma omp parallel for reduction(+:pap) schedule(static)
             for (int i = 1; i < M; ++i) {
                 for (int j = 1; j < N; ++j) {
                     const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                    r[k] = rhs[k];
-                    z[k] = r[k] / diagonal[k];
-                    p[k] = z[k];
-                    rho += r[k] * z[k];
+                    ap[k] = apply(p, k);
+                    pap += p[k] * ap[k];
                 }
             }
+            pap *= cell_area;
+            if (!(pap > 0.0) || !std::isfinite(pap)) {
+                breakdown = true;
+                break;
+            }
+            const double alpha = rho / pap;
+            double next_rho = 0.0, step_squared = 0.0;
+            #pragma omp parallel for reduction(+:next_rho,step_squared) schedule(static)
+            for (int i = 1; i < M; ++i) {
+                Sum sum;
+                for (int j = 1; j < N; ++j) {
+                    const std::size_t k = static_cast<std::size_t>(i) * stride + j;
+                    trial[k] = u[k] + alpha * p[k];
+                    const double step = trial[k] - u[k];
+                    step_squared += step * step;
+                    r[k] -= alpha * ap[k];
+                    z[k] = r[k] * inv_diag[k];
+                    next_rho += r[k] * z[k];
+                    sum.add(Energy(-0.5) * trial[k] * (Energy(rhs[k]) + r[k]));
+                }
+                row_energy[i] = sum.value;
+            }
+            ++iterations;
+            next_rho *= cell_area;
+            step_norm = std::sqrt(cell_area * step_squared);
+            Energy candidate = total(row_energy, cell_area);
+            if (!std::isfinite(candidate) || !std::isfinite(step_norm)
+                || !std::isfinite(next_rho) || next_rho < 0.0) {
+                breakdown = true;
+                break;
+            }
 
-            #pragma omp single
-            {
-                rho *= cell_area;
-                if (rho == 0.0) {
-                    step_norm = 0.0;
-                    scaled_residual_norm = 0.0;
-                    ++residual_checks;
-                    zero_recursive_residual = true;
-                    converged = true;
-                    stop = true;
-                } else if (!std::isfinite(rho) || rho < 0.0) {
+            const bool may_finish = step_norm < delta || next_rho == 0.0;
+            const bool audit = may_finish || increased(candidate, energy) || iterations % 64 == 0;
+            bool reject = false;
+            if (audit) {
+                const Diagnostics last = inspect(u);
+                diagnostics = inspect(trial);
+                ++residual_checks;
+                candidate = diagnostics.energy;
+                if (!std::isfinite(last.energy) || !std::isfinite(candidate)
+                    || !std::isfinite(diagnostics.scaled_norm)) {
                     breakdown = true;
-                    stop = true;
+                    have_diagnostics = false;
+                    break;
+                }
+                reject = increased(candidate, last.energy);
+                if (reject) {
+                    diagnostics = last;
+                    energy = last.energy;
+                    ++functional_increases;
+                    ++consecutive_rejections;
                 }
             }
-
-            for (std::size_t iteration = 0; iteration < max_iterations; ++iteration) {
-                if (stop) {
+            have_diagnostics = audit;
+            if (!reject) {
+                u.swap(trial);
+                energy = candidate;
+                consecutive_rejections = 0;
+                if (may_finish && diagnostics.scaled_norm < delta) {
+                    zero_recursive_residual = next_rho == 0.0 && step_norm >= delta;
+                    converged = true;
                     break;
                 }
-
-                #pragma omp single
-                {
-                    pap = 0.0;
-                    next_rho = 0.0;
-                    step_squared = 0.0;
-                    candidate_energy = 0.0L;
-                    candidate_scale = 0.0L;
-                    checked_residual_squared = 0.0L;
-                    reject_step = false;
-                    restart = false;
-                }
-
-                #pragma omp for reduction(+:pap) schedule(static)
+            }
+            if (reject || may_finish) {
+                ++restarts;
+                rho = 0.0;
+                #pragma omp parallel for reduction(+:rho) schedule(static)
                 for (int i = 1; i < M; ++i) {
                     for (int j = 1; j < N; ++j) {
                         const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                        ap[k] = diagonal[k] * p[k]
-                            - ax * (p[k - stride] + p[k + stride])
-                            - ay * (p[k - 1] + p[k + 1]);
-                        pap += p[k] * ap[k];
+                        r[k] = rhs[k] - apply(u, k);
+                        p[k] = r[k] * inv_diag[k];
+                        rho += r[k] * p[k];
                     }
                 }
-
-                #pragma omp single
-                {
-                    pap *= cell_area;
-                    if (!(pap > 0.0) || !std::isfinite(pap)) {
-                        breakdown = true;
-                        stop = true;
-                    } else {
-                        alpha = rho / pap;
-                    }
-                }
-                if (stop) {
-                    break;
-                }
-
-                #pragma omp for reduction(+:step_squared,next_rho) schedule(static)
-                for (int i = 1; i < M; ++i) {
-                    for (int j = 1; j < N; ++j) {
-                        const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                        const double step = alpha * p[k];
-                        previous_u[k] = u[k];
-                        u[k] += step;
-                        r[k] -= alpha * ap[k];
-                        z[k] = r[k] / diagonal[k];
-                        step_squared += step * step;
-                        next_rho += r[k] * z[k];
-                    }
-                }
-
-                #pragma omp for schedule(static)
-                for (int i = 1; i < M; ++i) {
-                    long double sum = 0.0L;
-                    long double correction = 0.0L;
-                    long double scale = 0.0L;
-                    long double residual_sum = 0.0L;
-                    for (int j = 1; j < N; ++j) {
-                        const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                        const long double au = apply_at(u, diagonal, k, stride, ax, ay);
-                        const long double value = u[k];
-                        const long double residual = static_cast<long double>(rhs[k]) - au;
-                        const long double scaled = residual / diagonal[k];
-                        compensated_add(value * (0.5L * au - rhs[k]), sum, correction);
-                        scale += std::fabs(value) * (
-                            0.5L * diagonal[k] * std::fabs(value) + std::fabs(rhs[k])
-                            + 0.5L * ax * (std::fabs(static_cast<long double>(u[k - stride]))
-                                + std::fabs(static_cast<long double>(u[k + stride])))
-                            + 0.5L * ay * (std::fabs(static_cast<long double>(u[k - 1]))
-                                + std::fabs(static_cast<long double>(u[k + 1]))));
-                        residual_sum += scaled * scaled;
-                    }
-                    row_energy[i] = sum;
-                    row_scale[i] = scale;
-                    row_residual[i] = residual_sum;
-                }
-
-                #pragma omp single
-                {
-                    ++iterations;
-                    step_norm = std::sqrt(cell_area * step_squared);
-                    next_rho *= cell_area;
-                    long double correction = 0.0L;
-                    for (int i = 1; i < M; ++i) {
-                        compensated_add(row_energy[i], candidate_energy, correction);
-                        candidate_scale += row_scale[i];
-                        checked_residual_squared += row_residual[i];
-                    }
-                    candidate_energy *= cell_area;
-                    candidate_scale *= cell_area;
-                    scaled_residual_norm = std::sqrt(static_cast<double>(cell_area * checked_residual_squared));
-                    const long double allowance = 64.0L * std::numeric_limits<double>::epsilon()
-                        * std::max(1.0L, std::max(energy_scale, candidate_scale));
-                    if (!std::isfinite(step_norm) || !std::isfinite(next_rho)
-                        || next_rho < 0.0 || !std::isfinite(candidate_energy)
-                        || !std::isfinite(candidate_scale) || !std::isfinite(scaled_residual_norm)) {
-                        breakdown = true;
-                        stop = true;
-                    } else if (candidate_energy > energy + allowance) {
-                        reject_step = true;
-                        restart = true;
-                        ++functional_increases;
-                        ++consecutive_rejections;
-                        if (consecutive_rejections >= 3) {
-                            breakdown = true;
-                        }
-                    } else {
-                        consecutive_rejections = 0;
-                        energy = candidate_energy;
-                        energy_scale = candidate_scale;
-                        if (step_norm < delta || next_rho == 0.0) {
-                            ++residual_checks;
-                            if (scaled_residual_norm < delta) {
-                                zero_recursive_residual = next_rho == 0.0 && step_norm >= delta;
-                                converged = true;
-                                stop = true;
-                            } else {
-                                restart = true;
-                            }
-                        }
-                    }
-                }
-                if (stop) {
-                    break;
-                }
-
-                if (restart) {
-                    if (reject_step) {
-                        #pragma omp for schedule(static)
-                        for (int i = 1; i < M; ++i) {
-                            for (int j = 1; j < N; ++j) {
-                                const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                                u[k] = previous_u[k];
-                            }
-                        }
-                    }
-                    #pragma omp single
-                    {
-                        next_rho = 0.0;
-                        ++restarts;
-                    }
-                    #pragma omp for reduction(+:next_rho) schedule(static)
-                    for (int i = 1; i < M; ++i) {
-                        for (int j = 1; j < N; ++j) {
-                            const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                            r[k] = static_cast<double>(static_cast<long double>(rhs[k])
-                                - apply_at(u, diagonal, k, stride, ax, ay));
-                            z[k] = r[k] / diagonal[k];
-                            p[k] = z[k];
-                            next_rho += r[k] * z[k];
-                        }
-                    }
-                    #pragma omp single
-                    {
-                        rho = next_rho * cell_area;
-                        if (breakdown || !(rho > 0.0) || !std::isfinite(rho)) {
-                            breakdown = true;
-                            stop = true;
-                        }
-                    }
-                    continue;
-                }
-
-                #pragma omp single
-                {
-                    beta = next_rho / rho;
-                    rho = next_rho;
-                }
-
-                #pragma omp for schedule(static)
+                rho *= cell_area;
+                breakdown = consecutive_rejections >= 3 || !(rho > 0.0) || !std::isfinite(rho);
+            } else {
+                const double beta = next_rho / rho;
+                rho = next_rho;
+                #pragma omp parallel for schedule(static)
                 for (int i = 1; i < M; ++i) {
                     for (int j = 1; j < N; ++j) {
                         const std::size_t k = static_cast<std::size_t>(i) * stride + j;
                         p[k] = z[k] + beta * p[k];
                     }
                 }
-
             }
+        }
+        if (!have_diagnostics) {
+            diagnostics = inspect(u);
+            ++residual_checks;
         }
         const double solve_seconds = wall_time() - solve_start;
-
-        double residual_squared = 0.0;
-        double rhs_squared = 0.0;
-        checked_residual_squared = 0.0L;
-        #pragma omp parallel for reduction(+:residual_squared,rhs_squared,checked_residual_squared) schedule(static)
-        for (int i = 1; i < M; ++i) {
-            for (int j = 1; j < N; ++j) {
-                const std::size_t k = static_cast<std::size_t>(i) * stride + j;
-                const long double au = apply_at(u, diagonal, k, stride, ax, ay);
-                const double residual = static_cast<double>(static_cast<long double>(rhs[k]) - au);
-                residual_squared += residual * residual;
-                rhs_squared += rhs[k] * rhs[k];
-                const long double scaled = static_cast<long double>(residual) / diagonal[k];
-                checked_residual_squared += scaled * scaled;
-            }
-        }
-        const double residual_norm = std::sqrt(cell_area * residual_squared);
+        energy = diagnostics.energy;
+        const double residual_norm = diagnostics.residual_norm;
+        const double scaled_residual_norm = diagnostics.scaled_norm;
         const double rhs_norm = std::sqrt(cell_area * rhs_squared);
-        const double relative_residual = rhs_norm > 0.0 ? residual_norm / rhs_norm
-            : residual_norm;
-        scaled_residual_norm = std::sqrt(static_cast<double>(cell_area * checked_residual_squared));
+        const double relative_residual = rhs_norm > 0.0 ? residual_norm / rhs_norm : residual_norm;
         if (!std::isfinite(residual_norm) || !std::isfinite(relative_residual)
             || !(scaled_residual_norm < delta)) {
             converged = false;
