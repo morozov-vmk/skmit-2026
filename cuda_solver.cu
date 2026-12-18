@@ -383,24 +383,22 @@ struct Work {
 
 void write_field(const char* filename, const Grid& g, const Device& d, const double* u) {
     const int s = g.stride;
-    std::vector<double> local(g.count), field;
-    if (!d.rank) field.resize(s * (g.N + 1));
-    copy_data(local.data(), u + s, g.count * sizeof(double), cudaMemcpyDeviceToHost);
-    int counts[2] = {}, offsets[2] = {};
-    for (int i = 0; i < d.size; ++i) {
-        const int start = i * (g.N - 1) / d.size;
-        offsets[i] = (start + 1) * s;
-        counts[i] = ((i + 1) * (g.N - 1) / d.size - start) * s;
+    std::vector<double> field(d.rank ? g.count : s * (g.N - 1));
+    copy_data(field.data(), u + s, g.count * sizeof(double), cudaMemcpyDeviceToHost);
+    if (d.rank) {
+        MPI_Send(field.data(), g.count, MPI_DOUBLE, 0, 1, MPI_COMM_WORLD);
+        return;
     }
-    MPI_Gatherv(local.data(), g.count, MPI_DOUBLE, field.data(), counts, offsets, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    if (d.rank) return;
+    if (d.size == 2)
+        MPI_Recv(field.data() + g.count, int(field.size()) - g.count, MPI_DOUBLE,
+                 1, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     std::ofstream out(filename);
     out << "x,y,u,inside\n" << std::scientific << std::setprecision(17);
     for (int i = 0; i <= g.M; ++i) {
         for (int j = 0; j <= g.N; ++j) {
             const double x = -1.1 + i * g.hx, y = -0.6 + j * g.hy;
             const bool boundary = i == 0 || i == g.M || j == 0 || j == g.N;
-            const double value = boundary ? std::sin(x + y) : field[j * s + i];
+            const double value = boundary ? std::sin(x + y) : field[(j - 1) * s + i];
             out << x << ',' << y << ',' << value << ',' << (x * x + 4.0 * y * y < 1.0) << '\n';
         }
     }
