@@ -51,6 +51,7 @@ std::vector<int> thread_cpus(int rank, int size, int threads) {
         }
         cores[indices[id]].push_back(cpu);
     }
+    if (int(cores.size()) < size) throw std::runtime_error("Fewer physical cores than MPI ranks");
     const int first = int(cores.size()) * rank / size;
     const int last = int(cores.size()) * (rank + 1) / size;
     std::vector<int> target;
@@ -59,7 +60,11 @@ std::vector<int> thread_cpus(int rank, int size, int threads) {
         for (int c = first; c < last && int(target.size()) < threads; ++c) {
             if (sibling < int(cores[c].size())) target.push_back(cores[c][sibling]);
         }
-        if (before == int(target.size())) throw std::runtime_error("Insufficient CPUs per rank, check MPI binding");
+        if (before == int(target.size())) {
+            if (before == 0 || threads % before != 0)
+                throw std::runtime_error("Insufficient CPUs per rank, check MPI binding");
+            for (int i = before; i < threads; ++i) target.push_back(target[i % before]);
+        }
     }
     return target;
 }

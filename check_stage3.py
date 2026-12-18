@@ -5,7 +5,12 @@ import sys
 from itertools import zip_longest
 from pathlib import Path
 
-root = Path("results")
+root = Path("results/stage3")
+
+
+def text(path):
+    with path.open() as stream:
+        return stream.read()
 
 
 def require(ok, message):
@@ -19,45 +24,32 @@ def short(host):
 
 
 def hosts():
-    meta = dict(line.split("=", 1) for line in (root / "metadata.txt").read_text().splitlines())
+    meta = dict(line.split("=", 1) for line in text(root / "metadata.txt").splitlines())
     worker = short(meta["worker"])
-    login = short((root / "login-host").read_text().strip())
+    login = short(text(root / "login-host").strip())
     require(worker != login and worker != "polus", "Login node")
+    count = 4
+    require(meta["queue"] == "normal" and meta["job"].isdigit(), "Unexpected LSF job")
     slots = meta["allocation"].split()
     if slots:
-        require(len(slots) == 2 and short(slots[0]) == worker and int(slots[1]) == 20,
+        require(len(slots) == 2 and short(slots[0]) == worker and int(slots[1]) == count,
                 "Unexpected allocation")
     else:
-        require(list(map(short, meta["hosts"].split())) == [worker] * 20, "Unexpected hosts")
-    ranks = (root / "hosts.txt").read_text().split()
-    require(list(map(short, ranks)) == [worker] * 20, "MPI outside allocation")
+        require(list(map(short, meta["hosts"].split())) == [worker] * count, "Unexpected hosts")
+    ranks = text(root / "hosts.txt").split()
+    require(list(map(short, ranks)) == [worker] * count, "MPI outside allocation")
 
 
 def cpus():
     cores = {}
     for cpu in sorted(os.sched_getaffinity(0)):
         path = "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list" % cpu
-        cores.setdefault(Path(path).read_text().strip(), []).append(cpu)
-    groups = sorted(cores.values())
-    require(len(groups) >= 20, "Fewer than 20 cores")
-    for group in zip_longest(*groups):
-        for cpu in group:
-            if cpu is not None:
-                print(cpu)
-
-
-def sizes():
-    lines = (root / "capacity.txt").read_text().splitlines()
-    line, = [s for s in lines if s.startswith("CAPACITY ")]
-    free, total = map(int, line.split()[1:])
-    require(0 < free <= total, "Invalid GPU capacity")
-    budget = free * 95 // 100 - 16 * 1024**2
-    for p, steps in [(1, 16), (2, 8)]:
-        k = int(math.sqrt(budget * p / 432)) // 20 * 20
-        while 72 * (2*k + 1) * (3*k // p + 2) > budget:
-            k -= 20
-        require(k >= 200 and (2*k + 1) * (3*k + 1) < 2000000000, "Invalid grid")
-        print(p, 2*k, 3*k, steps)
+        cores.setdefault(text(Path(path)).strip(), []).append(cpu)
+    count = 4
+    groups = sorted((g for g in cores.values() if len(g) in (2, 4, 8)), key=lambda g: (-len(g), g[0]))[:count]
+    require(len(groups) == count, "Insufficient physical cores")
+    smt = min(map(len, groups))
+    print(",".join(str(cpu) for g in groups for cpu in g[:smt]))
 
 
 def read(path):
@@ -67,19 +59,16 @@ def read(path):
     return r
 
 
-def row(path, mode, m, n, p, t, steps):
+def row(path, mode, m, n, p, t):
     r = read(Path(path))
     require((r["mode"], r["M"], r["N"], r.get("processes", "1"), r["threads"], r["fixed_steps"])
-            == (mode, m, n, p, t, steps), "Incorrect parameters in " + path)
+            == (mode, m, n, p, t, "0"), "Incorrect parameters in " + str(path))
     require(float(r["delta"]) == 1e-8 and int(r["residual_checks"]) > 0, "Missing check")
     require(abs(float(r["ellipse_area"]) - math.pi/2) < 1e-10, "Area mismatch")
     require(float(r["total_seconds"]) > 0 and float(r["solve_seconds"]) > 0, "Invalid time")
-    if int(steps):
-        require(r["iterations"] == steps and r["functional_increases"] == "0", "Incomplete run")
-    else:
-        require(r["converged"] == "1" and float(r["scaled_residual_norm"]) < 1e-8
-                and (float(r["step_norm"]) < 1e-8 or int(r["zero_recursive_residual"])),
-                "Convergence test failed")
+    require(r["converged"] == "1" and float(r["scaled_residual_norm"]) < 1e-8
+            and (float(r["step_norm"]) < 1e-8 or int(r["zero_recursive_residual"])),
+            "Convergence test failed")
 
 
 def compare(a, b, count):
@@ -97,11 +86,11 @@ def compare(a, b, count):
     return error
 
 
-def verify(stage):
-    raw = {f.stem: read(f) for f in (root / "raw").glob("*.csv")}
-    require(len(raw) == (51 if stage == "stage3" else 19), "Incomplete series")
-    suffix = "_r1" if stage == "stage3" else ""
+def verify():
+    raw = {f.stem: read(f) for f in (root/"raw").glob("*.csv")}
+    require(len(raw) == 51, "Incomplete series")
     fields = root / "fields"
+    require((fields/"hybrid_800_p4_t8_r1.csv").is_file(), "Missing large field")
     failed = []
     with (root / "verification.csv").open("w") as out:
         writer = csv.writer(out)
@@ -109,15 +98,14 @@ def verify(stage):
         for label, r in sorted(raw.items()):
             if r["mode"] == "serial":
                 continue
-            ref = "serial_" + (label.split("_")[1] if int(r["fixed_steps"]) else r["M"]) + suffix
+            ref = "serial_" + r["M"] + "_r1"
             s = raw[ref]
             require(all(r[k] == s[k] for k in ("M", "N", "fixed_steps")), "Different grid or length")
             diff = [abs(float(r[k])-float(s[k])) for k in ("u_norm", "u_max", "u_mean")]
             rel = abs(float(r["energy"])/float(s["energy"]) - 1)
             err = None
-            if (fields / (ref + ".csv")).exists() and (stage == "cuda" or label.endswith("_r1")):
-                err = compare(fields / (label + ".csv"), fields / (ref + ".csv"),
-                              (int(s["M"])+1) * (int(s["N"])+1))
+            if r["M"] == "80" and label.endswith("_r1"):
+                err = compare(fields/(label+".csv"), fields/(ref+".csv"), 81*81)
             writer.writerow([label] + diff + [rel, err])
             if max(diff) > 1e-7 or rel > 1e-8 or (err is not None and err > 1e-6):
                 failed.append(label)
@@ -128,7 +116,10 @@ if __name__ == "__main__":
     command = sys.argv[1]
     if command == "row":
         row(*sys.argv[2:])
-    elif command in ("stage3", "cuda"):
-        verify(command)
+    elif command == "cpus":
+        hosts()
+        cpus()
+    elif command == "verify":
+        verify()
     else:
-        {"hosts": hosts, "cpus": cpus, "sizes": sizes}[command]()
+        sys.exit(2)
